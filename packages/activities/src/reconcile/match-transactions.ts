@@ -15,26 +15,52 @@
  */
 import { withTransaction, type Pool } from '@qosfc/db';
 import type { PoolClient } from 'pg';
+import { readReferenceNumbers } from '@qosfc/domain';
 
 export type MatchOutcome = 'matched' | 'ambiguous' | 'unmatched';
 
 interface CandidateRow {
   readonly prize_draw_no: number;
   readonly member_id: string | null;
+  /** Set when the candidate was found through an old DD reference rather than a quoted prize draw number. */
+  readonly old_dd_ref?: number;
 }
 
-async function findReferencedMembers(client: PoolClient, reference: string | null): Promise<CandidateRow[]> {
-  if (!reference) return [];
-  const digitGroups = reference.match(/\d+/g) ?? [];
-  if (digitGroups.length === 0) return [];
+/**
+ * Candidates for a credit, from both its reference and its description
+ * (`readReferenceNumbers` explains why both). A quoted prize draw number wins;
+ * only when none of those is a member's number is an old Direct Debit
+ * reference ("DD1192", "001192") looked up in the register's Info, kept as
+ * `member_number.legacy_info`. An old DD reference is never read as a prize
+ * draw number: the digits belong to someone else.
+ */
+async function findReferencedMembers(
+  client: PoolClient,
+  reference: string | null,
+  description: string | null,
+): Promise<{ candidates: CandidateRow[]; oldDdRefs: readonly number[] }> {
+  const { prizeDrawNos, oldDdRefs } = readReferenceNumbers([reference, description]);
 
-  const numbers = [...new Set(digitGroups.map(Number))];
+  if (prizeDrawNos.length > 0) {
+    const { rows } = await client.query<CandidateRow>(
+      `SELECT prize_draw_no, member_id FROM member_number
+        WHERE prize_draw_no = ANY($1::int[]) AND row_type = 'member'`,
+      [prizeDrawNos],
+    );
+    if (rows.length > 0) return { candidates: rows, oldDdRefs };
+  }
+
+  if (oldDdRefs.length === 0) return { candidates: [], oldDdRefs };
   const { rows } = await client.query<CandidateRow>(
-    `SELECT prize_draw_no, member_id FROM member_number
-      WHERE prize_draw_no = ANY($1::int[]) AND row_type = 'member'`,
-    [numbers],
+    `SELECT DISTINCT ON (mn.prize_draw_no) mn.prize_draw_no, mn.member_id, dd.ref AS old_dd_ref
+       FROM unnest($1::int[]) AS dd(ref)
+       JOIN member_number mn
+         ON mn.row_type = 'member'
+        AND mn.legacy_info ~* ('(^|[^A-Za-z0-9])DD\\s*0*' || dd.ref::text || '([^0-9]|$)')
+      ORDER BY mn.prize_draw_no`,
+    [oldDdRefs],
   );
-  return rows;
+  return { candidates: rows, oldDdRefs };
 }
 
 async function amountMatchesActiveSubscription(client: PoolClient, memberId: string, amountPence: string): Promise<boolean> {
@@ -65,10 +91,17 @@ export async function matchBankTransaction(client: PoolClient, bankTransactionId
   const txn = txnRows[0];
   if (!txn || !txn.is_credit) return 'unmatched';
 
-  const candidates = await findReferencedMembers(client, txn.extracted_reference ?? txn.description);
+  const { candidates, oldDdRefs } = await findReferencedMembers(client, txn.extracted_reference, txn.description);
   if (candidates.length === 0) {
     await client.query(`UPDATE bank_transaction SET match_status = 'unmatched' WHERE id = $1`, [bankTransactionId]);
-    await openReviewTask(client, bankTransactionId, 'unmatched', 'No prize draw number could be read from the reference or description.');
+    await openReviewTask(
+      client,
+      bankTransactionId,
+      'unmatched',
+      oldDdRefs.length > 0
+        ? `No member's prize draw number is quoted, and the old Direct Debit reference ${oldDdRefs.map((n) => `DD${n}`).join(', ')} is not in any number's register Info.`
+        : 'No prize draw number could be read from the reference or description.',
+    );
     return 'unmatched';
   }
 
@@ -78,7 +111,10 @@ export async function matchBankTransaction(client: PoolClient, bankTransactionId
 
   for (const candidate of candidates) {
     let confidence = 0.5;
-    const evidence: Record<string, unknown> = { referenceQuotedNumber: candidate.prize_draw_no };
+    const evidence: Record<string, unknown> =
+      candidate.old_dd_ref === undefined || candidate.old_dd_ref === null
+        ? { referenceQuotedNumber: candidate.prize_draw_no }
+        : { oldDdReference: candidate.old_dd_ref, foundInLegacyInfoOf: candidate.prize_draw_no };
     if (candidate.member_id) {
       const amountMatches = await amountMatchesActiveSubscription(client, candidate.member_id, txn.amount_pence);
       evidence['amountMatchesActiveSubscription'] = amountMatches;

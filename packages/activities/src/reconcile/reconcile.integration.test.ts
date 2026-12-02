@@ -213,4 +213,56 @@ describeDb('bank reconciliation (GAP-33 / TG-04)', () => {
     const { rows: countRows } = await pool.query(`SELECT count(*)::int AS n FROM payment WHERE bank_transaction_id = $1`, [bankTransactionId]);
     expect(countRows[0].n).toBe(1);
   });
+
+  describe('old Direct Debit references (DD1192 / 001192) are not prize draw numbers', () => {
+    let statementNumber = 300;
+
+    beforeAll(async () => {
+      // 1192 is one member's prize draw number; DD1192 is another member's old DD reference.
+      const holder = (await pool.query(`INSERT INTO member (forename, surname) VALUES ('Number','Holder') RETURNING id`)).rows[0].id;
+      await pool.query(`INSERT INTO member_number (prize_draw_no, member_id, row_type) VALUES (1192, $1, 'member')`, [holder]);
+      const ddPayer = (await pool.query(`INSERT INTO member (forename, surname) VALUES ('Dd','Payer') RETURNING id`)).rows[0].id;
+      await pool.query(`INSERT INTO member_number (prize_draw_no, member_id, row_type, legacy_info) VALUES (2048, $1, 'member', 'DD1192')`, [ddPayer]);
+    });
+
+    async function candidatesFor(credit: Omit<BankCredit, 'valueDate' | 'typeRaw' | 'amountPence' | 'isCredit'>) {
+      statementNumber += 1;
+      const feed = new FakeBankFeed([
+        {
+          summary: { statementNumber, periodStart: '2026-09-01', periodEnd: '2026-09-01', source: 'csv', sourceRef: 'dd.csv' },
+          credits: [{ valueDate: '2026-09-01', typeRaw: 'Transfer', amountPence: '868', isCredit: true, ...credit }],
+        },
+      ]);
+      const [result] = await ingestNewStatements(pool, feed, { actorLabel: 'test' });
+      const { rows } = await pool.query<{ prize_draw_no: number; evidence: Record<string, unknown> }>(
+        `SELECT mc.prize_draw_no, mc.evidence FROM match_candidate mc
+           JOIN bank_transaction t ON t.id = mc.bank_transaction_id
+          WHERE t.external_id = $1 ORDER BY mc.prize_draw_no`,
+        [credit.externalId],
+      );
+      return { result, rows };
+    }
+
+    it('matches a zero-padded reference through the register Info, even when the bank stripped the zeros', async () => {
+      const { rows } = await candidatesFor({ externalId: 'dd-1', description: 'FPS, Sample J, 001192', extractedReference: '1192' });
+      expect(rows.map((r) => r.prize_draw_no)).toEqual([2048]);
+      expect(rows[0]!.evidence).toMatchObject({ oldDdReference: 1192, foundInLegacyInfoOf: 2048 });
+    });
+
+    it('matches a DD-prefixed reference through the register Info', async () => {
+      const { rows } = await candidatesFor({ externalId: 'dd-2', description: 'MRS SAMPLE E      DD1192', extractedReference: 'DD1192' });
+      expect(rows.map((r) => r.prize_draw_no)).toEqual([2048]);
+    });
+
+    it('prefers the quoted prize draw number and ignores the DD reference beside it', async () => {
+      const { rows } = await candidatesFor({ externalId: 'dd-3', description: 'FPS, Sample J, 4521/001192', extractedReference: '4521/001192' });
+      expect(rows.map((r) => r.prize_draw_no)).toEqual([4521]);
+    });
+
+    it('leaves a DD reference nobody holds unmatched rather than reading it as a prize draw number', async () => {
+      const { result, rows } = await candidatesFor({ externalId: 'dd-4', description: 'FPS, Sample K, DD4521', extractedReference: 'DD4521' });
+      expect(result).toMatchObject({ unmatched: 1 });
+      expect(rows).toHaveLength(0);
+    });
+  });
 });
